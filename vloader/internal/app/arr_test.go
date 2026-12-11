@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,7 +24,7 @@ func TestDispatchWishToRadarr(t *testing.T) {
 			if r.URL.Query().Get("term") != "tmdb:123" {
 				t.Errorf("unexpected lookup term %q", r.URL.Query().Get("term"))
 			}
-			json.NewEncoder(w).Encode([]arrMovieLookup{{Title: "Example Movie", TMDBID: 123, Year: 2025}})
+			json.NewEncoder(w).Encode([]arrMovieLookup{{Title: "Example Movie", TitleSlug: "example-movie-123", TMDBID: 123, Year: 2025}})
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/v3/rootfolder" {
@@ -45,7 +46,7 @@ func TestDispatchWishToRadarr(t *testing.T) {
 	if err := a.dispatchWish(t.Context(), Wish{Title: "Example Movie", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/media/movies", 4, 0); err != nil {
 		t.Fatal(err)
 	}
-	if added["tmdbId"] != float64(123) || added["qualityProfileId"] != float64(4) || added["rootFolderPath"] != "/media/movies" {
+	if added["titleSlug"] != "example-movie-123" || added["tmdbId"] != float64(123) || added["qualityProfileId"] != float64(4) || added["rootFolderPath"] != "/media/movies" {
 		t.Fatalf("unexpected Radarr payload: %#v", added)
 	}
 }
@@ -410,5 +411,18 @@ func TestSonarrSearchRequestIsDispatchedOnlyAfterAdminApproval(t *testing.T) {
 	approved := request(a, http.MethodPost, "/api/wishes/"+wish.ID, `{"status":"approved","rootFolderPath":"/media/series","qualityProfileId":2,"languageProfileId":1}`, a.origin, "admin-session")
 	if approved.Code != http.StatusOK || posts != 1 || a.wishes[0].Status != "approved" {
 		t.Fatalf("approval did not dispatch once: status=%d posts=%d wish=%+v body=%s", approved.Code, posts, a.wishes[0], approved.Body.String())
+	}
+}
+
+func TestArrValidationErrorDoesNotExposeSecrets(t *testing.T) {
+	a := testApp(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `[{"propertyName":"TitleSlug","errorCode":"NotEmptyValidator","errorMessage":"secret-key"}]`)
+	}))
+	defer server.Close()
+	_, err := a.arrRequest(t.Context(), server.URL, "secret-key", http.MethodPost, "movie", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "TitleSlug (NotEmptyValidator)") || strings.Contains(err.Error(), "secret-key") {
+		t.Fatalf("unexpected sanitized error: %v", err)
 	}
 }

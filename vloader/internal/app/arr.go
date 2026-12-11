@@ -15,6 +15,7 @@ import (
 
 type arrMovieLookup struct {
 	Title     string     `json:"title"`
+	TitleSlug string     `json:"titleSlug"`
 	TMDBID    int        `json:"tmdbId"`
 	IMDBID    string     `json:"imdbId"`
 	Year      int        `json:"year"`
@@ -26,6 +27,7 @@ type arrMovieLookup struct {
 
 type arrSeriesLookup struct {
 	Title      string     `json:"title"`
+	TitleSlug  string     `json:"titleSlug"`
 	TVDBID     int        `json:"tvdbId"`
 	IMDBID     string     `json:"imdbId"`
 	Year       int        `json:"year"`
@@ -134,6 +136,30 @@ func (a *App) arrRequest(ctx context.Context, base, apiKey, method, endpoint str
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if res.StatusCode == http.StatusBadRequest {
+			var issues []struct {
+				PropertyName string `json:"propertyName"`
+				ErrorCode    string `json:"errorCode"`
+			}
+			if json.NewDecoder(io.LimitReader(res.Body, 16<<10)).Decode(&issues) == nil {
+				var fields []string
+				for _, issue := range issues {
+					field := strings.TrimSpace(issue.PropertyName)
+					code := strings.TrimSpace(issue.ErrorCode)
+					if len(field) > 0 && len(field) <= 80 && len(code) <= 80 && strings.IndexFunc(field+code, func(r rune) bool {
+						return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.')
+					}) == -1 {
+						fields = append(fields, field+" ("+code+")")
+					}
+					if len(fields) == 5 {
+						break
+					}
+				}
+				if len(fields) > 0 {
+					return res.StatusCode, fmt.Errorf("API returned HTTP %d; invalid fields: %s", res.StatusCode, strings.Join(fields, ", "))
+				}
+			}
+		}
 		return res.StatusCode, fmt.Errorf("API returned HTTP %d", res.StatusCode)
 	}
 	if out == nil {
@@ -421,6 +447,7 @@ func (a *App) dispatchRadarr(ctx context.Context, cfg Config, wish Wish, rootFol
 	}
 	payload := map[string]any{
 		"title": selected.Title, "tmdbId": selected.TMDBID, "year": selected.Year,
+		"titleSlug":        selected.TitleSlug,
 		"qualityProfileId": defaults.QualityID, "rootFolderPath": defaults.RootFolder,
 		"monitored": true, "addOptions": map[string]any{"searchForMovie": true},
 	}
@@ -465,6 +492,7 @@ func (a *App) dispatchSonarr(ctx context.Context, cfg Config, wish Wish, rootFol
 	}
 	payload := map[string]any{
 		"title": selected.Title, "tvdbId": selected.TVDBID, "year": selected.Year,
+		"titleSlug":        selected.TitleSlug,
 		"qualityProfileId": defaults.QualityID,
 		"rootFolderPath":   defaults.RootFolder, "monitored": true, "seasonFolder": true,
 		"seriesType": "standard", "addOptions": map[string]any{"monitor": "all", "searchForMissingEpisodes": true},

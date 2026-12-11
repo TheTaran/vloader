@@ -1,4 +1,5 @@
 ## Unreleased
+- Include title slugs when sending approved titles to Radarr and Sonarr, and log sanitized validation fields on rejected requests.
 - Preserve selected destination and profile when administrators approve requests; avoid duplicate request descriptions.
 - Update Go to 1.27.5 to address standard library security advisories.
 - Keep request details readable by placing administrator approval controls on a separate row.
