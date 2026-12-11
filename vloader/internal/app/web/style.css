@@ -120,3 +120,11 @@ aside::-webkit-scrollbar-thumb{background:#59634f;border-radius:8px}
 @media(max-width:850px){aside:not(.mobile-open)>#admin-nav{display:none}.active-download{align-items:stretch;flex-direction:column}.download-progress{width:100%}.download-progress strong,.download-progress small{text-align:left}}
 
 .admin-download-history{max-width:900px;margin:0 0 30px}.admin-download-history h2{font-size:20px;margin:0 0 8px}.download-history-entry{display:flex;justify-content:space-between;gap:18px;padding:10px 0;border-top:1px solid var(--line)}.download-history-entry h3{font-size:13px;font-weight:500;margin:0 0 3px}.download-history-entry p,.download-history-entry small{color:var(--muted);font-size:10px;margin:0}.download-history-entry small{white-space:nowrap}.download-history-actions{display:grid;justify-items:end;gap:7px}.history-delete{min-height:30px;padding:5px 10px;font-size:11px}@media(max-width:560px){.download-history-entry{align-items:flex-start;flex-direction:column;gap:4px}.download-history-actions{justify-items:start}}
+
+/* Keep approval controls below request details so they cannot squeeze the title. */
+.wish-row>.wish-actions{order:1;flex:0 0 100%;max-width:100%;align-items:flex-end}
+.wish-actions label{margin:0;flex:1 1 220px;min-width:0}
+.wish-actions select{width:100%;min-width:0}
+.wish-row>.request-delete{flex:0 0 auto}
+.wish-content{overflow-wrap:anywhere}
+@media(max-width:560px){.wish-content{width:100%;flex:auto}.wish-row>.request-delete{align-self:flex-end}}
