@@ -1,4 +1,5 @@
 ## Unreleased
+- Preserve selected destination and profile when administrators approve requests; avoid duplicate request descriptions.
 - Update Go to 1.27.5 to address standard library security advisories.
 - Keep request details readable by placing administrator approval controls on a separate row.
 - Update Alpine to 3.25, go-oidc to v3.22.0 and x/crypto to v0.60.0 from the current component review.
