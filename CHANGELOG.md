@@ -1,4 +1,5 @@
 ## Unreleased
+- Update Go to 1.27.5 to address standard library security advisories.
 - Keep request details readable by placing administrator approval controls on a separate row.
 - Update Alpine to 3.25, go-oidc to v3.22.0 and x/crypto to v0.60.0 from the current component review.
 - Update Go to 1.27.4 and refresh go-jose, x/crypto and OAuth2 dependencies from the current component review.
