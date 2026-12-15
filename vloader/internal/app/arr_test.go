@@ -426,3 +426,42 @@ func TestArrValidationErrorDoesNotExposeSecrets(t *testing.T) {
 		t.Fatalf("unexpected sanitized error: %v", err)
 	}
 }
+
+func TestRadarrExistingMovieRequiresMatchingID(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		existingID int
+		wantError  bool
+	}{{"matching movie", 123, false}, {"different movie", 456, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api/v3/movie/lookup":
+					json.NewEncoder(w).Encode([]arrMovieLookup{{Title: "Movie", TitleSlug: "movie-123", TMDBID: 123}})
+				case r.URL.Path == "/api/v3/rootfolder":
+					json.NewEncoder(w).Encode([]arrRootFolder{{Path: "/movies"}})
+				case r.URL.Path == "/api/v3/qualityprofile":
+					json.NewEncoder(w).Encode([]arrProfile{{ID: 4}})
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v3/movie":
+					w.WriteHeader(http.StatusBadRequest)
+					io.WriteString(w, `[{"propertyName":"TmdbId","errorCode":"MovieExistsValidator"}]`)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie":
+					if r.URL.Query().Get("tmdbId") != "123" {
+						t.Error("wrong lookup id")
+					}
+					json.NewEncoder(w).Encode([]arrMovieLookup{{TMDBID: tc.existingID}})
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			a.cfg.RadarrURL, a.cfg.RadarrAPIKey = server.URL, "test-key"
+			err := a.dispatchWish(t.Context(), Wish{Title: "Movie", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/movies", 4, 0)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error=%v, wantError=%v", err, tc.wantError)
+			}
+		})
+	}
+}

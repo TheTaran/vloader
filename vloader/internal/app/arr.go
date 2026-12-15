@@ -452,6 +452,18 @@ func (a *App) dispatchRadarr(ctx context.Context, cfg Config, wish Wish, rootFol
 		"monitored": true, "addOptions": map[string]any{"searchForMovie": true},
 	}
 	status, err := a.arrRequest(ctx, cfg.RadarrURL, cfg.RadarrAPIKey, http.MethodPost, "movie", payload, nil)
+	if err != nil && status == http.StatusBadRequest && err.Error() == "API returned HTTP 400; invalid fields: TmdbId (MovieExistsValidator)" {
+		var existing []arrMovieLookup
+		query := url.Values{"tmdbId": {fmt.Sprint(selected.TMDBID)}}
+		if _, lookupErr := a.arrRequest(ctx, cfg.RadarrURL, cfg.RadarrAPIKey, http.MethodGet, "movie?"+query.Encode(), nil, &existing); lookupErr != nil {
+			return fmt.Errorf("Radarr could not verify existing movie: %w", lookupErr)
+		}
+		for _, movie := range existing {
+			if movie.TMDBID == selected.TMDBID {
+				return nil
+			}
+		}
+	}
 	if err != nil && status != http.StatusConflict {
 		return fmt.Errorf("Radarr add failed: %w", err)
 	}
