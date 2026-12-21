@@ -13,6 +13,8 @@
 
 vloader mirrors the configured Emby libraries into an authenticated web interface. It is designed for a small, self-hosted media environment where the original files remain on Emby or on a read-only NFS/SMB source.
 
+**AI transparency:** vloader was developed with the assistance of [OpenAI Codex](https://openai.com/codex/).
+
 vloader lets you:
 
 - browse movies and series by Emby library
