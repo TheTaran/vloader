@@ -1079,7 +1079,8 @@ func (a *App) saveAutomationSettings(w http.ResponseWriter, r *http.Request) {
 		SonarrAPIKey     string `json:"SonarrAPIKey"`
 		SonarrRootFolder string `json:"SonarrRootFolder"`
 		SonarrQualityID  int    `json:"SonarrQualityID"`
-		SonarrLanguageID int    `json:"SonarrLanguageID"`
+		// Accept this field from older cached browser code, then ignore it.
+		SonarrLanguageID int `json:"SonarrLanguageID"`
 	}
 	if !decode(w, r, &in) {
 		return

@@ -1,4 +1,5 @@
 ## Unreleased
+- Remove the obsolete Sonarr language-profile selector and stop querying or sending the deprecated language-profile API field.
 - Store reduced Radarr and Sonarr catalog snapshots and automatically approve matching requests already in their queues.
 - Approve requests for movies already present in Radarr after verifying their TMDb ID.
 - Update golang.org/x/crypto to v0.62.0.

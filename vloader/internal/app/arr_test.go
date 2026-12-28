@@ -43,7 +43,7 @@ func TestDispatchWishToRadarr(t *testing.T) {
 	}))
 	defer server.Close()
 	a.cfg.RadarrURL, a.cfg.RadarrAPIKey = server.URL, "radarr-secret"
-	if err := a.dispatchWish(t.Context(), Wish{Title: "Example Movie", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/media/movies", 4, 0); err != nil {
+	if err := a.dispatchWish(t.Context(), Wish{Title: "Example Movie", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/media/movies", 4); err != nil {
 		t.Fatal(err)
 	}
 	if added["titleSlug"] != "example-movie-123" || added["tmdbId"] != float64(123) || added["qualityProfileId"] != float64(4) || added["rootFolderPath"] != "/media/movies" {
@@ -177,10 +177,6 @@ func TestDispatchWishToSonarr(t *testing.T) {
 			json.NewEncoder(w).Encode([]arrProfile{{ID: 2}})
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.Path == "/api/v3/languageprofile" {
-			json.NewEncoder(w).Encode([]arrProfile{{ID: 1}})
-			return
-		}
 		if r.URL.Path != "/api/v3/series" {
 			t.Fatalf("unexpected Sonarr add path %s", r.URL.Path)
 		}
@@ -189,10 +185,10 @@ func TestDispatchWishToSonarr(t *testing.T) {
 	}))
 	defer server.Close()
 	a.cfg.SonarrURL, a.cfg.SonarrAPIKey = server.URL, "sonarr-secret"
-	if err := a.dispatchWish(t.Context(), Wish{Title: "Example Series", Type: "Series", Source: "imdb", ExternalID: "tt1234567"}, "/media/series", 2, 1); err != nil {
+	if err := a.dispatchWish(t.Context(), Wish{Title: "Example Series", Type: "Series", Source: "imdb", ExternalID: "tt1234567"}, "/media/series", 2); err != nil {
 		t.Fatal(err)
 	}
-	if added["tvdbId"] != float64(456) || added["qualityProfileId"] != float64(2) || added["languageProfileId"] != float64(1) || added["rootFolderPath"] != "/media/series" {
+	if added["tvdbId"] != float64(456) || added["qualityProfileId"] != float64(2) || added["rootFolderPath"] != "/media/series" || added["languageProfileId"] != nil {
 		t.Fatalf("unexpected Sonarr payload: %#v", added)
 	}
 }
@@ -217,8 +213,6 @@ func TestAutomationRootsAreAdminOnlyAndComeFromServices(t *testing.T) {
 			json.NewEncoder(w).Encode([]arrRootFolder{{Path: "/media/primary"}, {Path: "/media/archive"}})
 		case "/api/v3/qualityprofile":
 			json.NewEncoder(w).Encode([]arrProfile{{ID: 1, Name: "HD"}})
-		case "/api/v3/languageprofile":
-			json.NewEncoder(w).Encode([]arrProfile{{ID: 2, Name: "English"}})
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
@@ -239,7 +233,7 @@ func TestAutomationRootsAreAdminOnlyAndComeFromServices(t *testing.T) {
 		t.Fatalf("unexpected root folder response: %d %s", got.Code, got.Body.String())
 	}
 	got = request(a, http.MethodGet, "/api/settings/automation/options", "", "", "admin-session")
-	if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"qualityProfiles":[{"id":1,"name":"HD"}]`) || !strings.Contains(got.Body.String(), `"languageProfiles":[{"id":2,"name":"English"}]`) {
+	if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"qualityProfiles":[{"id":1,"name":"HD"}]`) || strings.Contains(got.Body.String(), "languageProfiles") {
 		t.Fatalf("unexpected approval options response: %d %s", got.Code, got.Body.String())
 	}
 }
@@ -263,7 +257,7 @@ func TestDispatchWishRejectsProfileNotOfferedByRadarr(t *testing.T) {
 	defer server.Close()
 	a := testApp(t)
 	a.cfg.RadarrURL, a.cfg.RadarrAPIKey = server.URL, "radarr-secret"
-	err := a.dispatchWish(t.Context(), Wish{Title: "Example", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/media/movies", 99, 0)
+	err := a.dispatchWish(t.Context(), Wish{Title: "Example", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/media/movies", 99)
 	if err == nil || !strings.Contains(err.Error(), "valid Radarr quality profile") || posts != 0 {
 		t.Fatalf("invalid profile was dispatched: err=%v posts=%d", err, posts)
 	}
@@ -286,7 +280,7 @@ func TestApprovalRejectsUnknownRootFolderBeforeAdding(t *testing.T) {
 	defer server.Close()
 	a := testApp(t)
 	a.cfg.RadarrURL, a.cfg.RadarrAPIKey = server.URL, "radarr-secret"
-	err := a.dispatchWish(t.Context(), Wish{Title: "Example", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/media/not-configured", 1, 0)
+	err := a.dispatchWish(t.Context(), Wish{Title: "Example", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/media/not-configured", 1)
 	if err == nil || !strings.Contains(err.Error(), "valid Radarr root folder") || posts != 0 {
 		t.Fatalf("unknown root folder was not rejected safely: err=%v posts=%d", err, posts)
 	}
@@ -357,7 +351,7 @@ func TestDispatchWishUsesFirstRadarrDefaults(t *testing.T) {
 	}))
 	defer server.Close()
 	a.cfg.RadarrURL, a.cfg.RadarrAPIKey = server.URL, "radarr-secret"
-	if err := a.dispatchWish(t.Context(), Wish{Title: "Default Movie", Type: "Movie", Source: "tmdb", ExternalID: "321"}, "/radarr/movies", 7, 0); err != nil {
+	if err := a.dispatchWish(t.Context(), Wish{Title: "Default Movie", Type: "Movie", Source: "tmdb", ExternalID: "321"}, "/radarr/movies", 7); err != nil {
 		t.Fatal(err)
 	}
 	if added["rootFolderPath"] != "/radarr/movies" || added["qualityProfileId"] != float64(7) {
@@ -376,8 +370,6 @@ func TestDispatchWishUsesFirstSonarrDefaults(t *testing.T) {
 			json.NewEncoder(w).Encode([]arrRootFolder{{Path: "/sonarr/series"}})
 		case "GET /api/v3/qualityprofile":
 			json.NewEncoder(w).Encode([]arrProfile{{ID: 8}})
-		case "GET /api/v3/languageprofile":
-			json.NewEncoder(w).Encode([]arrProfile{{ID: 2}})
 		case "POST /api/v3/series":
 			json.NewDecoder(r.Body).Decode(&added)
 			w.WriteHeader(http.StatusCreated)
@@ -387,10 +379,10 @@ func TestDispatchWishUsesFirstSonarrDefaults(t *testing.T) {
 	}))
 	defer server.Close()
 	a.cfg.SonarrURL, a.cfg.SonarrAPIKey = server.URL, "sonarr-secret"
-	if err := a.dispatchWish(t.Context(), Wish{Title: "Default Series", Type: "Series", Source: "tvdb", ExternalID: "654"}, "/sonarr/series", 8, 2); err != nil {
+	if err := a.dispatchWish(t.Context(), Wish{Title: "Default Series", Type: "Series", Source: "tvdb", ExternalID: "654"}, "/sonarr/series", 8); err != nil {
 		t.Fatal(err)
 	}
-	if added["rootFolderPath"] != "/sonarr/series" || added["qualityProfileId"] != float64(8) || added["languageProfileId"] != float64(2) {
+	if added["rootFolderPath"] != "/sonarr/series" || added["qualityProfileId"] != float64(8) || added["languageProfileId"] != nil {
 		t.Fatalf("Sonarr defaults were not used: %#v", added)
 	}
 }
@@ -486,10 +478,6 @@ func TestSonarrSearchRequestIsDispatchedOnlyAfterAdminApproval(t *testing.T) {
 			json.NewEncoder(w).Encode([]arrProfile{{ID: 2}})
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.Path == "/api/v3/languageprofile" {
-			json.NewEncoder(w).Encode([]arrProfile{{ID: 1}})
-			return
-		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
 			posts++
 			w.WriteHeader(http.StatusCreated)
@@ -512,7 +500,7 @@ func TestSonarrSearchRequestIsDispatchedOnlyAfterAdminApproval(t *testing.T) {
 	if err := json.Unmarshal(created.Body.Bytes(), &wish); err != nil {
 		t.Fatal(err)
 	}
-	approved := request(a, http.MethodPost, "/api/wishes/"+wish.ID, `{"status":"approved","rootFolderPath":"/media/series","qualityProfileId":2,"languageProfileId":1}`, a.origin, "admin-session")
+	approved := request(a, http.MethodPost, "/api/wishes/"+wish.ID, `{"status":"approved","rootFolderPath":"/media/series","qualityProfileId":2}`, a.origin, "admin-session")
 	if approved.Code != http.StatusOK || posts != 1 || a.wishes[0].Status != "approved" {
 		t.Fatalf("approval did not dispatch once: status=%d posts=%d wish=%+v body=%s", approved.Code, posts, a.wishes[0], approved.Body.String())
 	}
@@ -562,7 +550,7 @@ func TestRadarrExistingMovieRequiresMatchingID(t *testing.T) {
 			}))
 			defer server.Close()
 			a.cfg.RadarrURL, a.cfg.RadarrAPIKey = server.URL, "test-key"
-			err := a.dispatchWish(t.Context(), Wish{Title: "Movie", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/movies", 4, 0)
+			err := a.dispatchWish(t.Context(), Wish{Title: "Movie", Type: "Movie", Source: "tmdb", ExternalID: "123"}, "/movies", 4)
 			if (err != nil) != tc.wantError {
 				t.Fatalf("error=%v, wantError=%v", err, tc.wantError)
 			}

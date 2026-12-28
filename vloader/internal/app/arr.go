@@ -111,13 +111,11 @@ type arrProfile struct {
 type arrDefaults struct {
 	RootFolder string
 	QualityID  int
-	LanguageID int
 }
 
 type arrApprovalOptions struct {
-	Roots            []string     `json:"roots"`
-	QualityProfiles  []arrProfile `json:"qualityProfiles"`
-	LanguageProfiles []arrProfile `json:"languageProfiles,omitempty"`
+	Roots           []string     `json:"roots"`
+	QualityProfiles []arrProfile `json:"qualityProfiles"`
 }
 
 func boundedSearchText(value string, limit int) string {
@@ -580,14 +578,6 @@ func (a *App) loadAutomationOptions(parent context.Context) (map[string]arrAppro
 				seen[folder] = true
 			}
 		}
-		if mediaType == "Series" {
-			var languages []arrProfile
-			status, err := a.arrRequest(ctx, service.base, service.key, http.MethodGet, "languageprofile", nil, &languages)
-			if err != nil && status != http.StatusNotFound {
-				return nil, fmt.Errorf("Sonarr language profile lookup failed: %w", err)
-			}
-			options.LanguageProfiles = usableProfiles(languages)
-		}
 		result[mediaType] = options
 	}
 	return result, nil
@@ -625,7 +615,7 @@ func selectedProfileID(profiles []arrProfile, selected int, label string, requir
 	return 0, fmt.Errorf("select a valid %s", label)
 }
 
-func (a *App) dispatchWish(ctx context.Context, wish Wish, rootFolder string, qualityProfileID, languageProfileID int) error {
+func (a *App) dispatchWish(ctx context.Context, wish Wish, rootFolder string, qualityProfileID int) error {
 	cfg := a.config()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -639,7 +629,7 @@ func (a *App) dispatchWish(ctx context.Context, wish Wish, rootFolder string, qu
 		if cfg.SonarrURL == "" {
 			return fmt.Errorf("Sonarr is not configured")
 		}
-		return a.dispatchSonarr(ctx, cfg, wish, rootFolder, qualityProfileID, languageProfileID)
+		return a.dispatchSonarr(ctx, cfg, wish, rootFolder, qualityProfileID)
 	default:
 		return fmt.Errorf("unsupported request type %q", wish.Type)
 	}
@@ -702,7 +692,7 @@ func (a *App) dispatchRadarr(ctx context.Context, cfg Config, wish Wish, rootFol
 	return nil
 }
 
-func (a *App) dispatchSonarr(ctx context.Context, cfg Config, wish Wish, rootFolder string, qualityProfileID, languageProfileID int) error {
+func (a *App) dispatchSonarr(ctx context.Context, cfg Config, wish Wish, rootFolder string, qualityProfileID int) error {
 	var matches []arrSeriesLookup
 	query := url.Values{"term": {arrLookupTerm(wish)}}
 	if _, err := a.arrRequest(ctx, cfg.SonarrURL, cfg.SonarrAPIKey, http.MethodGet, "series/lookup?"+query.Encode(), nil, &matches); err != nil {
@@ -730,7 +720,7 @@ func (a *App) dispatchSonarr(ctx context.Context, cfg Config, wish Wish, rootFol
 	if selected == nil || selected.TVDBID < 1 {
 		return fmt.Errorf("Sonarr did not find a matching series")
 	}
-	defaults, err := a.resolveSonarrDefaults(ctx, cfg, rootFolder, qualityProfileID, languageProfileID)
+	defaults, err := a.resolveSonarrDefaults(ctx, cfg, rootFolder, qualityProfileID)
 	if err != nil {
 		return err
 	}
@@ -740,9 +730,6 @@ func (a *App) dispatchSonarr(ctx context.Context, cfg Config, wish Wish, rootFol
 		"qualityProfileId": defaults.QualityID,
 		"rootFolderPath":   defaults.RootFolder, "monitored": true, "seasonFolder": true,
 		"seriesType": "standard", "addOptions": map[string]any{"monitor": "all", "searchForMissingEpisodes": true},
-	}
-	if defaults.LanguageID > 0 {
-		payload["languageProfileId"] = defaults.LanguageID
 	}
 	status, err := a.arrRequest(ctx, cfg.SonarrURL, cfg.SonarrAPIKey, http.MethodPost, "series", payload, nil)
 	if err != nil && status != http.StatusConflict {
@@ -784,7 +771,7 @@ func (a *App) resolveRadarrDefaults(ctx context.Context, cfg Config, selectedRoo
 	return arrDefaults{RootFolder: rootFolder, QualityID: qualityID}, nil
 }
 
-func (a *App) resolveSonarrDefaults(ctx context.Context, cfg Config, selectedRoot string, qualityProfileID, languageProfileID int) (arrDefaults, error) {
+func (a *App) resolveSonarrDefaults(ctx context.Context, cfg Config, selectedRoot string, qualityProfileID int) (arrDefaults, error) {
 	var roots []arrRootFolder
 	if _, err := a.arrRequest(ctx, cfg.SonarrURL, cfg.SonarrAPIKey, http.MethodGet, "rootfolder", nil, &roots); err != nil {
 		return arrDefaults{}, fmt.Errorf("Sonarr has no usable root folder")
@@ -801,17 +788,5 @@ func (a *App) resolveSonarrDefaults(ctx context.Context, cfg Config, selectedRoo
 	if err != nil {
 		return arrDefaults{}, err
 	}
-	defaults := arrDefaults{RootFolder: rootFolder, QualityID: qualityID}
-	var languages []arrProfile
-	status, err := a.arrRequest(ctx, cfg.SonarrURL, cfg.SonarrAPIKey, http.MethodGet, "languageprofile", nil, &languages)
-	if err == nil {
-		languageID, selectErr := selectedProfileID(usableProfiles(languages), languageProfileID, "Sonarr language profile", len(usableProfiles(languages)) > 0)
-		if selectErr != nil {
-			return arrDefaults{}, selectErr
-		}
-		defaults.LanguageID = languageID
-	} else if err != nil && status != http.StatusNotFound {
-		return arrDefaults{}, fmt.Errorf("Sonarr language profile lookup failed: %w", err)
-	}
-	return defaults, nil
+	return arrDefaults{RootFolder: rootFolder, QualityID: qualityID}, nil
 }
