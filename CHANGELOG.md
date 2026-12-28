@@ -1,4 +1,5 @@
 ## Unreleased
+- Store reduced Radarr and Sonarr catalog snapshots and automatically approve matching requests already in their queues.
 - Approve requests for movies already present in Radarr after verifying their TMDb ID.
 - Update golang.org/x/crypto to v0.62.0.
 - Include title slugs when sending approved titles to Radarr and Sonarr, and log sanitized validation fields on rejected requests.

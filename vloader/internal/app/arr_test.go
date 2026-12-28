@@ -51,6 +51,110 @@ func TestDispatchWishToRadarr(t *testing.T) {
 	}
 }
 
+func TestSyncArrCatalogPersistsAvailabilityAndAutomaticallyApprovesQueuedRequests(t *testing.T) {
+	radarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v3/movie" || r.Header.Get("X-Api-Key") != "radarr-secret" {
+			t.Fatalf("unexpected Radarr request: %s %s", r.Method, r.URL.String())
+		}
+		json.NewEncoder(w).Encode([]map[string]any{{"title": "Queued Movie", "tmdbId": 123, "imdbId": "tt1234567", "year": 2024, "status": "released", "hasFile": false, "monitored": true, "path": "/private/movies/Queued Movie"}})
+	}))
+	defer radarr.Close()
+	sonarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v3/series" || r.Header.Get("X-Api-Key") != "sonarr-secret" {
+			t.Fatalf("unexpected Sonarr request: %s %s", r.Method, r.URL.String())
+		}
+		json.NewEncoder(w).Encode([]map[string]any{{"title": "Queued Series", "tvdbId": 456, "tmdbId": 789, "imdbId": "tt7654321", "year": 2023, "status": "continuing", "monitored": true, "statistics": map[string]int{"episodeFileCount": 2, "episodeCount": 3, "totalEpisodeCount": 8}, "path": "/private/series/Queued Series"}})
+	}))
+	defer sonarr.Close()
+
+	a := testApp(t)
+	a.cfg = Config{RadarrURL: radarr.URL, RadarrAPIKey: "radarr-secret", SonarrURL: sonarr.URL, SonarrAPIKey: "sonarr-secret"}
+	a.wishes = []Wish{
+		{ID: "movie", Title: "Queued Movie", Type: "Movie", Source: "tmdb", ExternalID: "123", Status: "pending"},
+		{ID: "series", Title: "Queued Series", Type: "Series", Source: "tvdb", ExternalID: "456", Status: "pending"},
+		{ID: "different-id", Title: "Queued Movie", Type: "Movie", Source: "tmdb", ExternalID: "999", Status: "pending"},
+	}
+	if err := a.syncArrCatalog(t.Context(), a.cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.arrCatalog.Radarr) != 1 || a.arrCatalog.Radarr[0].HasFile || !a.arrCatalog.Radarr[0].Monitored || a.arrCatalog.Radarr[0].TMDBID != 123 {
+		t.Fatalf("unexpected Radarr snapshot: %+v", a.arrCatalog.Radarr)
+	}
+	if len(a.arrCatalog.Sonarr) != 1 || a.arrCatalog.Sonarr[0].EpisodeFileCount != 2 || a.arrCatalog.Sonarr[0].TotalEpisodeCount != 8 || a.arrCatalog.Sonarr[0].TMDBID != 789 {
+		t.Fatalf("unexpected Sonarr snapshot: %+v", a.arrCatalog.Sonarr)
+	}
+	if a.wishes[0].Status != "approved" || !a.wishes[0].AlreadyInQueue || a.wishes[1].Status != "approved" || !a.wishes[1].AlreadyInQueue || a.wishes[2].Status != "pending" {
+		t.Fatalf("existing requests were not matched and approved correctly: %+v", a.wishes)
+	}
+	stored, err := os.ReadFile(a.data + "/arr-catalog.json")
+	if err != nil || !json.Valid(stored) || strings.Contains(string(stored), "/private/") || strings.Contains(string(stored), "radarr-secret") || strings.Contains(string(stored), "sonarr-secret") {
+		t.Fatalf("unsafe or invalid Arr snapshot: %s err=%v", stored, err)
+	}
+	wishes, err := os.ReadFile(a.data + "/wishes.json")
+	if err != nil || !strings.Contains(string(wishes), `"alreadyInQueue":true`) {
+		t.Fatalf("automatically approved status was not persisted: %s err=%v", wishes, err)
+	}
+}
+
+func TestNewRequestAlreadyInArrCatalogIsApprovedWithoutDispatch(t *testing.T) {
+	a := testApp(t)
+	a.cfg.RadarrURL, a.cfg.RadarrAPIKey = "https://radarr.example.test", "radarr-secret"
+	a.arrCatalog.Radarr = []arrMovieRecord{{Title: "Queued Movie", TMDBID: 123, HasFile: false, Monitored: true}}
+	a.arrCatalog.RadarrUpdatedAt = time.Now().UTC()
+	a.sessions["user-session"] = session{User: "viewer", Expiry: time.Now().Add(time.Hour)}
+	sessionRoles.Store("user-session", "user")
+	t.Cleanup(func() { sessionRoles.Delete("user-session") })
+
+	created := request(a, http.MethodPost, "/api/wishes", `{"title":"Queued Movie","type":"Movie","source":"tmdb","externalId":"123"}`, a.origin, "user-session")
+	var wish Wish
+	if err := json.Unmarshal(created.Body.Bytes(), &wish); err != nil || created.Code != http.StatusOK || wish.Status != "approved" || !wish.AlreadyInQueue {
+		t.Fatalf("queued title was not automatically approved: status=%d wish=%+v err=%v body=%s", created.Code, wish, err, created.Body.String())
+	}
+	if len(a.notifications) != 0 {
+		t.Fatal("already queued request generated a pending-request notification")
+	}
+}
+
+func TestNewRequestDoesNotTrustStaleArrCatalog(t *testing.T) {
+	a := testApp(t)
+	a.cfg.RadarrURL, a.cfg.RadarrAPIKey = "https://radarr.example.test", "radarr-secret"
+	a.arrCatalog.Radarr = []arrMovieRecord{{Title: "Possibly removed", TMDBID: 123}}
+	a.arrCatalog.RadarrUpdatedAt = time.Now().Add(-2 * time.Hour)
+	a.sessions["user-session"] = session{User: "viewer", Expiry: time.Now().Add(time.Hour)}
+	sessionRoles.Store("user-session", "user")
+	t.Cleanup(func() { sessionRoles.Delete("user-session") })
+
+	created := request(a, http.MethodPost, "/api/wishes", `{"title":"Possibly removed","type":"Movie","source":"tmdb","externalId":"123"}`, a.origin, "user-session")
+	var wish Wish
+	if err := json.Unmarshal(created.Body.Bytes(), &wish); err != nil || created.Code != http.StatusOK || wish.Status != "pending" || wish.AlreadyInQueue {
+		t.Fatalf("stale Arr snapshot auto-approved a request: status=%d wish=%+v err=%v body=%s", created.Code, wish, err, created.Body.String())
+	}
+	if len(a.notifications) != 1 {
+		t.Fatal("request against stale service data was not queued for review")
+	}
+}
+
+func TestArrCatalogRefreshFailurePreservesPreviousSnapshot(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	defer server.Close()
+	a := testApp(t)
+	a.cfg = Config{RadarrURL: server.URL, RadarrAPIKey: "radarr-secret"}
+	a.arrCatalog.Radarr = []arrMovieRecord{{Title: "Previously synced", TMDBID: 321}}
+	if err := persist(a.data+"/arr-catalog.json", a.arrCatalog); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.syncArrCatalog(t.Context(), a.cfg); err == nil {
+		t.Fatal("failed Radarr sync was reported as successful")
+	}
+	if len(a.arrCatalog.Radarr) != 1 || a.arrCatalog.Radarr[0].TMDBID != 321 {
+		t.Fatalf("failed refresh replaced the previous Radarr snapshot: %+v", a.arrCatalog)
+	}
+	stored, err := os.ReadFile(a.data + "/arr-catalog.json")
+	if err != nil || !strings.Contains(string(stored), "Previously synced") {
+		t.Fatalf("last successful snapshot was not retained: %s err=%v", stored, err)
+	}
+}
+
 func TestDispatchWishToSonarr(t *testing.T) {
 	a := testApp(t)
 	var added map[string]any

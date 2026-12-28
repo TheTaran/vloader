@@ -23,7 +23,8 @@ vloader lets you:
 - download original movies and individual episodes; downloading a season starts one download per episode
 - use a responsive interface on phones, tablets, and desktop browsers
 - request movies and series through Radarr and Sonarr search
-- approve requests with an administrator-selected destination folder
+- automatically approve titles that are already queued in the configured services
+- approve other requests with an administrator-selected destination folder
 - review all requests, monitor active download progress, and remove individual completed or cancelled download-history entries in a dedicated administrator workspace
 - notify administrators about new requests and requesters when a title becomes available in Emby
 - trigger a library sync from a Radarr or Sonarr webhook
@@ -116,11 +117,11 @@ In **Settings → All content**, administrators can hide selected imported libra
 
 ### Requests, Radarr, and Sonarr
 
-Configure the Radarr and Sonarr URLs and API keys under **Settings → Automation**. Users then search the matching service from **Requests** and select the exact movie or series. This creates a pending request only.
+Configure the Radarr and Sonarr URLs and API keys under **Settings → Automation**. vloader periodically stores a private, reduced snapshot of both service catalogs, including provider IDs and file or episode availability. A matching new request is approved automatically and marked as already in the queue. Other requests wait for administrator review.
 
 An administrator sees every request in the dedicated **Admin** workspace, selects a destination folder and quality profile returned by Radarr or Sonarr, and approves or declines it. The same workspace lists active browser downloads with the user, title, bytes transferred, and remaining size. Where Sonarr provides language profiles, the administrator selects one of those too. On approval, vloader sends the selected title and choices to the matching service. Root folders and profiles remain managed by Radarr and Sonarr; their API keys never reach the browser.
 
-Request cards show the selected poster and details returned by Radarr or Sonarr. During each Emby sync, vloader checks approved requests against the mirrored library. When it finds a match, the request becomes available and exposes its download action.
+Request cards show the selected poster and details returned by Radarr or Sonarr. During each library sync, vloader refreshes the saved service catalogs and checks approved requests against the mirrored Emby library. When it finds a match, the request becomes available and exposes its download action. If a service cannot be reached, vloader keeps its last successful snapshot.
 
 ### Notifications
 
