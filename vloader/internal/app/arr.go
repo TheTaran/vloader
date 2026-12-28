@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,19 +23,63 @@ type arrMovieLookup struct {
 	Overview  string     `json:"overview"`
 	Genres    []string   `json:"genres"`
 	InCinemas string     `json:"inCinemas"`
+	Status    string     `json:"status"`
+	HasFile   bool       `json:"hasFile"`
+	Monitored bool       `json:"monitored"`
 	Images    []arrImage `json:"images"`
 }
 
 type arrSeriesLookup struct {
-	Title      string     `json:"title"`
-	TitleSlug  string     `json:"titleSlug"`
-	TVDBID     int        `json:"tvdbId"`
-	IMDBID     string     `json:"imdbId"`
-	Year       int        `json:"year"`
-	Overview   string     `json:"overview"`
-	Genres     []string   `json:"genres"`
-	FirstAired string     `json:"firstAired"`
-	Images     []arrImage `json:"images"`
+	Title      string   `json:"title"`
+	TitleSlug  string   `json:"titleSlug"`
+	TVDBID     int      `json:"tvdbId"`
+	TMDBID     int      `json:"tmdbId"`
+	IMDBID     string   `json:"imdbId"`
+	Year       int      `json:"year"`
+	Overview   string   `json:"overview"`
+	Genres     []string `json:"genres"`
+	FirstAired string   `json:"firstAired"`
+	Status     string   `json:"status"`
+	Monitored  bool     `json:"monitored"`
+	Statistics struct {
+		EpisodeFileCount  int `json:"episodeFileCount"`
+		EpisodeCount      int `json:"episodeCount"`
+		TotalEpisodeCount int `json:"totalEpisodeCount"`
+	} `json:"statistics"`
+	Images []arrImage `json:"images"`
+}
+
+// arrCatalog stores only identifiers and availability state from the configured
+// automation services. In particular, Arr paths and full provider payloads are
+// never copied into the vloader snapshot.
+type arrCatalog struct {
+	Radarr          []arrMovieRecord  `json:"radarr"`
+	Sonarr          []arrSeriesRecord `json:"sonarr"`
+	RadarrUpdatedAt time.Time         `json:"radarrUpdatedAt,omitempty"`
+	SonarrUpdatedAt time.Time         `json:"sonarrUpdatedAt,omitempty"`
+}
+
+type arrMovieRecord struct {
+	Title     string `json:"title"`
+	Year      int    `json:"year,omitempty"`
+	TMDBID    int    `json:"tmdbId,omitempty"`
+	IMDBID    string `json:"imdbId,omitempty"`
+	Status    string `json:"status,omitempty"`
+	HasFile   bool   `json:"hasFile"`
+	Monitored bool   `json:"monitored"`
+}
+
+type arrSeriesRecord struct {
+	Title             string `json:"title"`
+	Year              int    `json:"year,omitempty"`
+	TVDBID            int    `json:"tvdbId,omitempty"`
+	TMDBID            int    `json:"tmdbId,omitempty"`
+	IMDBID            string `json:"imdbId,omitempty"`
+	Status            string `json:"status,omitempty"`
+	Monitored         bool   `json:"monitored"`
+	EpisodeFileCount  int    `json:"episodeFileCount"`
+	EpisodeCount      int    `json:"episodeCount"`
+	TotalEpisodeCount int    `json:"totalEpisodeCount"`
 }
 
 type arrImage struct {
@@ -51,6 +96,8 @@ type arrSearchResult struct {
 	ExternalID string `json:"externalId"`
 	ImageURL   string `json:"imageUrl,omitempty"`
 }
+
+const arrResponseLimit = 64 << 20
 
 type arrRootFolder struct {
 	Path string `json:"path"`
@@ -165,10 +212,195 @@ func (a *App) arrRequest(ctx context.Context, base, apiKey, method, endpoint str
 	if out == nil {
 		return res.StatusCode, nil
 	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(res.Body, arrResponseLimit)).Decode(out); err != nil {
 		return res.StatusCode, fmt.Errorf("invalid API response: %w", err)
 	}
 	return res.StatusCode, nil
+}
+
+func hasConfiguredArr(cfg Config) bool {
+	return cfg.RadarrURL != "" && cfg.RadarrAPIKey != "" || cfg.SonarrURL != "" && cfg.SonarrAPIKey != ""
+}
+
+func arrSnapshotFresh(updated time.Time, cfg Config) bool {
+	if updated.IsZero() {
+		return false
+	}
+	interval := time.Duration(cfg.SyncIntervalMinutes) * time.Minute
+	if interval < 5*time.Minute {
+		interval = time.Hour
+	}
+	return time.Since(updated) <= interval
+}
+
+func (a *App) arrCatalogNeedsRefresh() bool {
+	cfg := a.config()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	interval := time.Duration(cfg.SyncIntervalMinutes) * time.Minute
+	if interval < 5*time.Minute {
+		interval = time.Hour
+	}
+	now := time.Now()
+	if cfg.RadarrURL != "" && cfg.RadarrAPIKey != "" && (a.arrCatalog.RadarrUpdatedAt.IsZero() || now.Sub(a.arrCatalog.RadarrUpdatedAt) >= interval) {
+		return true
+	}
+	if cfg.SonarrURL != "" && cfg.SonarrAPIKey != "" && (a.arrCatalog.SonarrUpdatedAt.IsZero() || now.Sub(a.arrCatalog.SonarrUpdatedAt) >= interval) {
+		return true
+	}
+	return cfg.RadarrURL == "" && len(a.arrCatalog.Radarr) > 0 || cfg.SonarrURL == "" && len(a.arrCatalog.Sonarr) > 0
+}
+
+func (a *App) syncArrCatalog(ctx context.Context, cfg Config) error {
+	a.mu.RLock()
+	next := a.arrCatalog
+	a.mu.RUnlock()
+	var changed bool
+	var syncErrors []error
+	now := time.Now().UTC()
+
+	if cfg.RadarrURL == "" || cfg.RadarrAPIKey == "" {
+		if len(next.Radarr) > 0 || !next.RadarrUpdatedAt.IsZero() {
+			next.Radarr = nil
+			next.RadarrUpdatedAt = now
+			changed = true
+		}
+	} else {
+		var movies []arrMovieLookup
+		if _, err := a.arrRequest(ctx, cfg.RadarrURL, cfg.RadarrAPIKey, http.MethodGet, "movie", nil, &movies); err != nil {
+			syncErrors = append(syncErrors, fmt.Errorf("Radarr catalog lookup failed: %w", err))
+		} else if len(movies) > 100000 {
+			syncErrors = append(syncErrors, errors.New("Radarr catalog exceeds 100,000 movies"))
+		} else {
+			next.Radarr = make([]arrMovieRecord, 0, len(movies))
+			for _, movie := range movies {
+				title := strings.TrimSpace(movie.Title)
+				if title == "" || len([]rune(title)) > 180 {
+					continue
+				}
+				imdbID := ""
+				if imdbIDPattern.MatchString(movie.IMDBID) {
+					imdbID = movie.IMDBID
+				}
+				next.Radarr = append(next.Radarr, arrMovieRecord{Title: title, Year: movie.Year, TMDBID: movie.TMDBID, IMDBID: imdbID, Status: boundedSearchText(movie.Status, 32), HasFile: movie.HasFile, Monitored: movie.Monitored})
+			}
+			next.RadarrUpdatedAt = now
+			changed = true
+		}
+	}
+
+	if cfg.SonarrURL == "" || cfg.SonarrAPIKey == "" {
+		if len(next.Sonarr) > 0 || !next.SonarrUpdatedAt.IsZero() {
+			next.Sonarr = nil
+			next.SonarrUpdatedAt = now
+			changed = true
+		}
+	} else {
+		var series []arrSeriesLookup
+		if _, err := a.arrRequest(ctx, cfg.SonarrURL, cfg.SonarrAPIKey, http.MethodGet, "series", nil, &series); err != nil {
+			syncErrors = append(syncErrors, fmt.Errorf("Sonarr catalog lookup failed: %w", err))
+		} else if len(series) > 100000 {
+			syncErrors = append(syncErrors, errors.New("Sonarr catalog exceeds 100,000 series"))
+		} else {
+			next.Sonarr = make([]arrSeriesRecord, 0, len(series))
+			for _, show := range series {
+				title := strings.TrimSpace(show.Title)
+				if title == "" || len([]rune(title)) > 180 {
+					continue
+				}
+				imdbID := ""
+				if imdbIDPattern.MatchString(show.IMDBID) {
+					imdbID = show.IMDBID
+				}
+				next.Sonarr = append(next.Sonarr, arrSeriesRecord{Title: title, Year: show.Year, TVDBID: show.TVDBID, TMDBID: show.TMDBID, IMDBID: imdbID, Status: boundedSearchText(show.Status, 32), Monitored: show.Monitored, EpisodeFileCount: show.Statistics.EpisodeFileCount, EpisodeCount: show.Statistics.EpisodeCount, TotalEpisodeCount: show.Statistics.TotalEpisodeCount})
+			}
+			next.SonarrUpdatedAt = now
+			changed = true
+		}
+	}
+
+	if changed {
+		if err := persist(a.data+"/arr-catalog.json", next); err != nil {
+			return errors.Join(append(syncErrors, fmt.Errorf("save Arr catalog: %w", err))...)
+		}
+		a.mu.Lock()
+		a.arrCatalog = next
+		a.mu.Unlock()
+		a.autoApproveAlreadyQueuedWishes(next, cfg)
+	}
+	return errors.Join(syncErrors...)
+}
+
+func (a *App) autoApproveAlreadyQueuedWishes(catalog arrCatalog, cfg Config) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	next := append([]Wish(nil), a.wishes...)
+	changed := false
+	for i := range next {
+		if next[i].Status != "pending" || !arrCatalogContainsWish(catalog, cfg, next[i]) {
+			continue
+		}
+		next[i].Status = "approved"
+		next[i].AlreadyInQueue = true
+		next[i].UpdatedAt = time.Now().UTC()
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	if err := persist(a.data+"/wishes.json", next); err != nil {
+		log.Printf("vloader: could not save automatically approved requests: %v", err)
+		return
+	}
+	a.wishes = next
+}
+
+func arrCatalogContainsWish(catalog arrCatalog, cfg Config, wish Wish) bool {
+	if wish.Type == "Movie" && cfg.RadarrURL != "" && cfg.RadarrAPIKey != "" && arrSnapshotFresh(catalog.RadarrUpdatedAt, cfg) {
+		for _, movie := range catalog.Radarr {
+			if wish.ExternalID != "" {
+				switch wish.Source {
+				case "tmdb":
+					if movie.TMDBID > 0 && fmt.Sprint(movie.TMDBID) == wish.ExternalID {
+						return true
+					}
+				case "imdb":
+					if strings.EqualFold(movie.IMDBID, wish.ExternalID) {
+						return true
+					}
+				}
+				continue
+			}
+			if normalizedTitle(movie.Title) != "" && normalizedTitle(movie.Title) == normalizedTitle(wish.Title) {
+				return true
+			}
+		}
+	}
+	if wish.Type == "Series" && cfg.SonarrURL != "" && cfg.SonarrAPIKey != "" && arrSnapshotFresh(catalog.SonarrUpdatedAt, cfg) {
+		for _, series := range catalog.Sonarr {
+			if wish.ExternalID != "" {
+				switch wish.Source {
+				case "tvdb":
+					if series.TVDBID > 0 && fmt.Sprint(series.TVDBID) == wish.ExternalID {
+						return true
+					}
+				case "tmdb":
+					if series.TMDBID > 0 && fmt.Sprint(series.TMDBID) == wish.ExternalID {
+						return true
+					}
+				case "imdb":
+					if strings.EqualFold(series.IMDBID, wish.ExternalID) {
+						return true
+					}
+				}
+				continue
+			}
+			if normalizedTitle(series.Title) != "" && normalizedTitle(series.Title) == normalizedTitle(wish.Title) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func arrLookupTerm(wish Wish) string {

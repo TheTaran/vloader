@@ -15,7 +15,6 @@ import (
 	"log"
 	"mime"
 	"net/http"
-	"net/http/httptest"
 	"net/mail"
 	"net/url"
 	"os"
@@ -164,6 +163,7 @@ type Wish struct {
 	ExternalID            string    `json:"externalId,omitempty"`
 	SourceURL             string    `json:"sourceUrl,omitempty"`
 	Status                string    `json:"status"`
+	AlreadyInQueue        bool      `json:"alreadyInQueue,omitempty"`
 	CanCancel             bool      `json:"canCancel,omitempty"`
 	CanDelete             bool      `json:"canDelete,omitempty"`
 	HiddenByRequester     bool      `json:"hiddenByRequester,omitempty"`
@@ -219,6 +219,7 @@ type App struct {
 	syncMu                  sync.Mutex
 	cfg                     Config
 	catalog                 Catalog
+	arrCatalog              arrCatalog
 	wishes                  []Wish
 	wishMetadata            map[string]wishMetadataCache
 	availabilityEmailQueued map[string]bool
@@ -365,6 +366,9 @@ func New() (*App, error) {
 	if e := loadState(a.data+"/catalog.json", &a.catalog); e != nil {
 		return nil, e
 	}
+	if e := loadState(a.data+"/arr-catalog.json", &a.arrCatalog); e != nil {
+		return nil, e
+	}
 	if e := loadState(a.data+"/wishes.json", &a.wishes); e != nil {
 		return nil, e
 	}
@@ -423,6 +427,8 @@ func New() (*App, error) {
 	}
 	if len(configuredMediaServers(a.cfg)) > 0 && a.catalogNeedsDateRefresh() {
 		go a.syncBackground()
+	} else if a.arrCatalogNeedsRefresh() {
+		go a.syncArrBackground()
 	}
 	return a, nil
 }
@@ -446,17 +452,38 @@ func (a *App) scheduler() {
 		}
 		t := time.NewTimer(time.Duration(minutes) * time.Minute)
 		<-t.C
-		if a.config().SyncEnabled && len(configuredMediaServers(a.config())) > 0 {
+		if a.config().SyncEnabled && (len(configuredMediaServers(a.config())) > 0 || hasConfiguredArr(a.config())) {
 			a.syncBackground()
 		}
 	}
 }
 func (a *App) syncBackground() {
-	r := httptest.NewRequest(http.MethodPost, "/api/sync", nil)
-	w := httptest.NewRecorder()
-	a.syncCatalog(w, r)
-	if w.Code >= 300 {
-		log.Printf("scheduled sync failed: %s", w.Body.String())
+	if !a.syncMu.TryLock() {
+		return
+	}
+	defer a.syncMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if len(configuredMediaServers(a.config())) > 0 {
+		if _, status, err := a.runCatalogSync(ctx); err != nil {
+			log.Printf("scheduled sync failed status=%d: %v", status, err)
+		}
+		return
+	}
+	if err := a.syncArrCatalog(ctx, a.config()); err != nil {
+		log.Printf("scheduled Arr catalog sync failed: %v", err)
+	}
+}
+
+func (a *App) syncArrBackground() {
+	if !a.syncMu.TryLock() {
+		return
+	}
+	defer a.syncMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := a.syncArrCatalog(ctx, a.config()); err != nil {
+		log.Printf("scheduled Arr catalog sync failed: %v", err)
 	}
 }
 func (a *App) configureOIDC(c Config) error {
@@ -1075,17 +1102,19 @@ func (a *App) saveAutomationSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.syncMu.Lock()
-	defer a.syncMu.Unlock()
 	c := old
 	c.RadarrURL, c.RadarrAPIKey = in.RadarrURL, in.RadarrAPIKey
 	c.SonarrURL, c.SonarrAPIKey = in.SonarrURL, in.SonarrAPIKey
 	if err := persist(a.data+"/settings.json", c); err != nil {
+		a.syncMu.Unlock()
 		fail(w, http.StatusInternalServerError, "Failed to save automation settings")
 		return
 	}
 	a.mu.Lock()
 	a.cfg = c
 	a.mu.Unlock()
+	a.syncMu.Unlock()
+	go a.syncArrBackground()
 	jsonOut(w, map[string]bool{"ok": true})
 }
 
@@ -1638,6 +1667,9 @@ func (a *App) runCatalogSync(ctx context.Context) (Catalog, int, error) {
 	servers := configuredMediaServers(c)
 	if len(servers) == 0 {
 		return Catalog{}, http.StatusBadRequest, errors.New("No media server configured")
+	}
+	if err := a.syncArrCatalog(ctx, c); err != nil {
+		log.Printf("vloader: could not refresh Arr catalog: %v", err)
 	}
 	next := Catalog{SourceURL: c.EmbyURL, Libraries: []Item{}, Items: []Item{}, Updated: time.Now()}
 	if len(c.MediaServers) > 0 {

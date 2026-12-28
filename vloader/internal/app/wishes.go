@@ -440,6 +440,10 @@ func (a *App) createWish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if arrCatalogContainsWish(a.arrCatalog, a.cfg, wish) {
+		wish.Status = "approved"
+		wish.AlreadyInQueue = true
+	}
 	next := append(append([]Wish(nil), a.wishes...), wish)
 	if err := persist(a.data+"/wishes.json", next); err != nil {
 		a.mu.Unlock()
@@ -448,10 +452,12 @@ func (a *App) createWish(w http.ResponseWriter, r *http.Request) {
 	}
 	a.wishes = next
 	a.mu.Unlock()
-	select {
-	case a.notifications <- wish:
-	default:
-		log.Printf("vloader: email notification queue is full; request %s was saved without an email", wish.ID)
+	if wish.Status == "pending" {
+		select {
+		case a.notifications <- wish:
+		default:
+			log.Printf("vloader: email notification queue is full; request %s was saved without an email", wish.ID)
+		}
 	}
 	wish.RequesterEmail = ""
 	jsonOut(w, wish)
