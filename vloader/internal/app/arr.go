@@ -256,6 +256,8 @@ func (a *App) syncArrCatalog(ctx context.Context, cfg Config) error {
 	var changed bool
 	var syncErrors []error
 	now := time.Now().UTC()
+	syncStarted := time.Now()
+	log.Printf("vloader: Arr catalog sync event=started radarr=%t sonarr=%t", cfg.RadarrURL != "" && cfg.RadarrAPIKey != "", cfg.SonarrURL != "" && cfg.SonarrAPIKey != "")
 
 	if cfg.RadarrURL == "" || cfg.RadarrAPIKey == "" {
 		if len(next.Radarr) > 0 || !next.RadarrUpdatedAt.IsZero() {
@@ -264,10 +266,14 @@ func (a *App) syncArrCatalog(ctx context.Context, cfg Config) error {
 			changed = true
 		}
 	} else {
+		serviceStarted := time.Now()
 		var movies []arrMovieLookup
-		if _, err := a.arrRequest(ctx, cfg.RadarrURL, cfg.RadarrAPIKey, http.MethodGet, "movie", nil, &movies); err != nil {
+		status, err := a.arrRequest(ctx, cfg.RadarrURL, cfg.RadarrAPIKey, http.MethodGet, "movie", nil, &movies)
+		if err != nil {
+			log.Printf("vloader: Arr catalog sync event=service_failed service=radarr status=%d duration=%s", status, time.Since(serviceStarted).Round(time.Millisecond))
 			syncErrors = append(syncErrors, fmt.Errorf("Radarr catalog lookup failed: %w", err))
 		} else if len(movies) > 100000 {
+			log.Printf("vloader: Arr catalog sync event=service_failed service=radarr reason=record_limit duration=%s", time.Since(serviceStarted).Round(time.Millisecond))
 			syncErrors = append(syncErrors, errors.New("Radarr catalog exceeds 100,000 movies"))
 		} else {
 			next.Radarr = make([]arrMovieRecord, 0, len(movies))
@@ -284,6 +290,7 @@ func (a *App) syncArrCatalog(ctx context.Context, cfg Config) error {
 			}
 			next.RadarrUpdatedAt = now
 			changed = true
+			log.Printf("vloader: Arr catalog sync event=service_completed service=radarr records=%d duration=%s", len(next.Radarr), time.Since(serviceStarted).Round(time.Millisecond))
 		}
 	}
 
@@ -294,10 +301,14 @@ func (a *App) syncArrCatalog(ctx context.Context, cfg Config) error {
 			changed = true
 		}
 	} else {
+		serviceStarted := time.Now()
 		var series []arrSeriesLookup
-		if _, err := a.arrRequest(ctx, cfg.SonarrURL, cfg.SonarrAPIKey, http.MethodGet, "series", nil, &series); err != nil {
+		status, err := a.arrRequest(ctx, cfg.SonarrURL, cfg.SonarrAPIKey, http.MethodGet, "series", nil, &series)
+		if err != nil {
+			log.Printf("vloader: Arr catalog sync event=service_failed service=sonarr status=%d duration=%s", status, time.Since(serviceStarted).Round(time.Millisecond))
 			syncErrors = append(syncErrors, fmt.Errorf("Sonarr catalog lookup failed: %w", err))
 		} else if len(series) > 100000 {
+			log.Printf("vloader: Arr catalog sync event=service_failed service=sonarr reason=record_limit duration=%s", time.Since(serviceStarted).Round(time.Millisecond))
 			syncErrors = append(syncErrors, errors.New("Sonarr catalog exceeds 100,000 series"))
 		} else {
 			next.Sonarr = make([]arrSeriesRecord, 0, len(series))
@@ -314,17 +325,25 @@ func (a *App) syncArrCatalog(ctx context.Context, cfg Config) error {
 			}
 			next.SonarrUpdatedAt = now
 			changed = true
+			log.Printf("vloader: Arr catalog sync event=service_completed service=sonarr records=%d duration=%s", len(next.Sonarr), time.Since(serviceStarted).Round(time.Millisecond))
 		}
 	}
 
 	if changed {
 		if err := persist(a.data+"/arr-catalog.json", next); err != nil {
+			log.Printf("vloader: Arr catalog sync event=persist_failed duration=%s", time.Since(syncStarted).Round(time.Millisecond))
 			return errors.Join(append(syncErrors, fmt.Errorf("save Arr catalog: %w", err))...)
 		}
 		a.mu.Lock()
 		a.arrCatalog = next
 		a.mu.Unlock()
+		log.Printf("vloader: Arr catalog sync event=persisted radarr_records=%d sonarr_records=%d duration=%s", len(next.Radarr), len(next.Sonarr), time.Since(syncStarted).Round(time.Millisecond))
 		a.autoApproveAlreadyQueuedWishes(next, cfg)
+	} else {
+		log.Printf("vloader: Arr catalog sync event=unchanged duration=%s", time.Since(syncStarted).Round(time.Millisecond))
+	}
+	if len(syncErrors) > 0 {
+		log.Printf("vloader: Arr catalog sync event=partial_failure duration=%s failed_services=%d", time.Since(syncStarted).Round(time.Millisecond), len(syncErrors))
 	}
 	return errors.Join(syncErrors...)
 }
@@ -334,6 +353,7 @@ func (a *App) autoApproveAlreadyQueuedWishes(catalog arrCatalog, cfg Config) {
 	defer a.mu.Unlock()
 	next := append([]Wish(nil), a.wishes...)
 	changed := false
+	approvedCount := 0
 	for i := range next {
 		if next[i].Status != "pending" || !arrCatalogContainsWish(catalog, cfg, next[i]) {
 			continue
@@ -342,6 +362,7 @@ func (a *App) autoApproveAlreadyQueuedWishes(catalog arrCatalog, cfg Config) {
 		next[i].AlreadyInQueue = true
 		next[i].UpdatedAt = time.Now().UTC()
 		changed = true
+		approvedCount++
 	}
 	if !changed {
 		return
@@ -351,6 +372,7 @@ func (a *App) autoApproveAlreadyQueuedWishes(catalog arrCatalog, cfg Config) {
 		return
 	}
 	a.wishes = next
+	log.Printf("vloader: request event=auto_approved_already_queued count=%d", approvedCount)
 }
 
 func arrCatalogContainsWish(catalog arrCatalog, cfg Config, wish Wish) bool {

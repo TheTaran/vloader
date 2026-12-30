@@ -452,6 +452,7 @@ func (a *App) createWish(w http.ResponseWriter, r *http.Request) {
 	}
 	a.wishes = next
 	a.mu.Unlock()
+	log.Printf("vloader: request event=created request_id=%s type=%s status=%s", wish.ID, wish.Type, wish.Status)
 	if wish.Status == "pending" {
 		select {
 		case a.notifications <- wish:
@@ -807,6 +808,7 @@ func (a *App) updateWish(w http.ResponseWriter, r *http.Request) {
 	}
 	a.wishes = next
 	a.mu.Unlock()
+	log.Printf("vloader: request event=reviewed request_id=%s type=%s action=%s", requested.ID, requested.Type, in.Status)
 	jsonOut(w, map[string]bool{"ok": true})
 }
 
@@ -836,6 +838,7 @@ func (a *App) cancelWish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.wishes = next
+		log.Printf("vloader: request event=cancelled request_id=%s type=%s", next[i].ID, next[i].Type)
 		jsonOut(w, map[string]bool{"ok": true})
 		return
 	}
@@ -866,6 +869,7 @@ func (a *App) deleteOwnWish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.wishes = next
+		log.Printf("vloader: request event=hidden_by_requester request_id=%s type=%s", next[i].ID, next[i].Type)
 		jsonOut(w, map[string]bool{"ok": true})
 		return
 	}
@@ -896,6 +900,7 @@ func (a *App) deleteWish(w http.ResponseWriter, r *http.Request) {
 	a.wishes = next
 	delete(a.wishMetadata, id)
 	delete(a.availabilityEmailQueued, id)
+	log.Printf("vloader: request event=deleted_by_admin request_id=%s", id)
 	jsonOut(w, map[string]bool{"ok": true})
 }
 

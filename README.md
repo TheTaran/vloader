@@ -263,6 +263,8 @@ Application errors and relevant request failures are written to container logs. 
 docker compose logs -f vloader
 ```
 
+The logs also record login outcomes, request state changes, and media-server/Radarr/Sonarr synchronization starts, results, item counts, and durations. They omit passwords, API keys, usernames, request titles, and media paths.
+
 ## Development and Validation
 
 Run these commands from the repository root:

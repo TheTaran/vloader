@@ -465,7 +465,7 @@ func (a *App) syncBackground() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	if len(configuredMediaServers(a.config())) > 0 {
-		if _, status, err := a.runCatalogSync(ctx); err != nil {
+		if _, status, err := a.runCatalogSync(ctx, "scheduled"); err != nil {
 			log.Printf("scheduled sync failed status=%d: %v", status, err)
 		}
 		return
@@ -754,7 +754,7 @@ func (a *App) me(w http.ResponseWriter, r *http.Request) {
 	c := a.config()
 	jsonOut(w, map[string]any{"user": name, "role": a.role(r), "admin": a.role(r) == "admin", "oidc": a.oauth != nil, "localAuth": a.localAuth, "requesterEmailAvailable": a.emailForUser(user) != "", "latestUpdatesDays": c.LatestUpdatesDays, "embyConfigured": hasMediaServerURL(c)})
 }
-func (a *App) issue(w http.ResponseWriter, r *http.Request, user, role, displayName, email string) {
+func (a *App) issue(w http.ResponseWriter, r *http.Request, user, role, displayName, email string) bool {
 	a.mu.Lock()
 	for k, s := range a.sessions {
 		if time.Now().After(s.Expiry) {
@@ -764,7 +764,7 @@ func (a *App) issue(w http.ResponseWriter, r *http.Request, user, role, displayN
 	if len(a.sessions) >= 1000 {
 		a.mu.Unlock()
 		fail(w, 503, "Too many sessions")
-		return
+		return false
 	}
 	if c, e := r.Cookie("vloader_session"); e == nil {
 		delete(a.sessions, c.Value)
@@ -807,9 +807,11 @@ func (a *App) issue(w http.ResponseWriter, r *http.Request, user, role, displayN
 		a.enqueueAvailabilityNotice(notice)
 	}
 	http.SetCookie(w, &http.Cookie{Name: "vloader_session", Value: key, Path: "/", HttpOnly: true, Secure: strings.HasPrefix(a.origin, "https:"), SameSite: http.SameSiteLaxMode, MaxAge: 43200})
+	return true
 }
 func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	if !a.localAuth {
+		log.Print("vloader: auth event=local_login outcome=denied reason=disabled")
 		fail(w, 404, "Local authentication is disabled")
 		return
 	}
@@ -821,6 +823,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	until := a.attempts["local"]
 	if time.Now().Before(until) {
 		a.mu.Unlock()
+		log.Print("vloader: auth event=local_login outcome=denied reason=rate_limited")
 		fail(w, 429, "Please wait a moment")
 		return
 	}
@@ -828,10 +831,14 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	e := bcrypt.CompareHashAndPassword(a.password, []byte(in.Password))
 	if e != nil || subtle.ConstantTimeCompare([]byte(in.Username), []byte(env("ADMIN_USERNAME", "admin"))) != 1 {
+		log.Print("vloader: auth event=local_login outcome=failed reason=invalid_credentials")
 		fail(w, 401, "Sign-in failed")
 		return
 	}
-	a.issue(w, r, in.Username, "admin", "", "")
+	if !a.issue(w, r, in.Username, "admin", "", "") {
+		return
+	}
+	log.Print("vloader: auth event=local_login outcome=success role=admin")
 	jsonOut(w, map[string]bool{"ok": true})
 }
 func (a *App) logout(w http.ResponseWriter, r *http.Request) {
@@ -840,6 +847,7 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 		delete(a.sessions, c.Value)
 		a.mu.Unlock()
 	}
+	log.Print("vloader: auth event=logout outcome=success")
 	http.SetCookie(w, &http.Cookie{Name: "vloader_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: strings.HasPrefix(a.origin, "https:"), SameSite: http.SameSiteLaxMode})
 	jsonOut(w, map[string]bool{"ok": true})
 }
@@ -949,6 +957,7 @@ func (a *App) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	tok, e := a.oauth.Exchange(ctx, r.URL.Query().Get("code"), oauth2.VerifierOption(f.Verifier))
 	if e != nil {
 		log.Print("vloader: OIDC authorization code exchange failed")
+		log.Print("vloader: auth event=oidc_login outcome=failed reason=code_exchange")
 		fail(w, 401, "OIDC sign-in failed")
 		return
 	}
@@ -956,11 +965,13 @@ func (a *App) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	id, e := a.verifier.Verify(ctx, raw)
 	if e != nil {
 		log.Print("vloader: OIDC ID token verification failed")
+		log.Print("vloader: auth event=oidc_login outcome=failed reason=token_verification")
 		fail(w, 401, "Invalid ID token")
 		return
 	}
 	if id.Nonce != f.Nonce {
 		log.Print("vloader: OIDC ID token nonce mismatch")
+		log.Print("vloader: auth event=oidc_login outcome=failed reason=nonce_mismatch")
 		fail(w, 401, "Invalid ID token")
 		return
 	}
@@ -972,6 +983,7 @@ func (a *App) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	var tokenClaims map[string]json.RawMessage
 	if e := id.Claims(&tokenClaims); e != nil {
 		log.Print("vloader: OIDC ID token claims could not be decoded")
+		log.Print("vloader: auth event=oidc_login outcome=failed reason=invalid_claims")
 		fail(w, 401, "Invalid ID token")
 		return
 	}
@@ -980,6 +992,7 @@ func (a *App) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		hasAnyCSVValue(cfg.OIDCAllowedGroups, groups) ||
 		hasAnyCSVValue(cfg.OIDCAdminGroups, groups)
 	if !allowed {
+		log.Print("vloader: auth event=oidc_login outcome=denied reason=not_allowlisted")
 		fail(w, 403, "Account not authorized")
 		return
 	}
@@ -987,7 +1000,10 @@ func (a *App) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	if hasExactCSVValue(cfg.OIDCAdminSubjects, id.Subject) || hasAnyCSVValue(cfg.OIDCAdminGroups, groups) {
 		role = "admin"
 	}
-	a.issue(w, r, id.Subject, role, oidcDisplayName(tokenClaims, id.Subject), oidcVerifiedEmail(tokenClaims))
+	if !a.issue(w, r, id.Subject, role, oidcDisplayName(tokenClaims, id.Subject), oidcVerifiedEmail(tokenClaims)) {
+		return
+	}
+	log.Printf("vloader: auth event=oidc_login outcome=success role=%s", role)
 	http.Redirect(w, r, "/", 303)
 }
 func (a *App) config() Config { a.mu.RLock(); defer a.mu.RUnlock(); return a.cfg }
@@ -1554,11 +1570,12 @@ func (a *App) fetchMediaServer(ctx context.Context, server MediaServer, endpoint
 }
 func (a *App) syncCatalog(w http.ResponseWriter, r *http.Request) {
 	if !a.syncMu.TryLock() {
+		log.Print("vloader: catalog sync event=skipped trigger=admin_manual reason=already_running")
 		fail(w, 409, "Sync already in progress")
 		return
 	}
 	defer a.syncMu.Unlock()
-	next, status, err := a.runCatalogSync(r.Context())
+	next, status, err := a.runCatalogSync(r.Context(), "admin_manual")
 	if err != nil {
 		fail(w, status, err.Error())
 		return
@@ -1645,6 +1662,7 @@ func (a *App) externalSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.syncMu.TryLock() {
+		log.Print("vloader: catalog sync event=skipped trigger=external_webhook reason=already_running")
 		fail(w, http.StatusConflict, "Sync already in progress")
 		return
 	}
@@ -1655,17 +1673,28 @@ func (a *App) externalSync(w http.ResponseWriter, r *http.Request) {
 		defer a.syncMu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		if _, status, err := a.runCatalogSync(ctx); err != nil {
+		if _, status, err := a.runCatalogSync(ctx, "external_webhook"); err != nil {
 			log.Printf("vloader: external sync failed status=%d: %v", status, err)
 		}
 	}()
+	log.Print("vloader: catalog sync event=accepted trigger=external_webhook")
 	w.WriteHeader(http.StatusAccepted)
 	jsonOut(w, map[string]bool{"ok": true, "queued": true})
 }
 
-func (a *App) runCatalogSync(ctx context.Context) (Catalog, int, error) {
+func (a *App) runCatalogSync(ctx context.Context, trigger string) (result Catalog, statusCode int, syncErr error) {
+	started := time.Now()
 	c := a.config()
 	servers := configuredMediaServers(c)
+	log.Printf("vloader: catalog sync event=started trigger=%s servers=%d", trigger, len(servers))
+	defer func() {
+		duration := time.Since(started).Round(time.Millisecond)
+		if syncErr != nil {
+			log.Printf("vloader: catalog sync event=failed trigger=%s status=%d duration=%s", trigger, statusCode, duration)
+			return
+		}
+		log.Printf("vloader: catalog sync event=completed trigger=%s libraries=%d items=%d duration=%s", trigger, len(result.Libraries), len(result.Items), duration)
+	}()
 	if len(servers) == 0 {
 		return Catalog{}, http.StatusBadRequest, errors.New("No media server configured")
 	}
@@ -1677,8 +1706,11 @@ func (a *App) runCatalogSync(ctx context.Context) (Catalog, int, error) {
 		next.SourceURL = "multiple"
 	}
 	for _, server := range servers {
+		serverStarted := time.Now()
+		serverLibraries, serverItems := 0, 0
 		var libs struct{ Items []Item }
 		if err := a.fetchMediaServer(ctx, server, "/Library/MediaFolders", &libs); err != nil {
+			log.Printf("vloader: catalog sync event=server_failed source=%s stage=libraries duration=%s", server.Type, time.Since(serverStarted).Round(time.Millisecond))
 			return Catalog{}, http.StatusBadGateway, err
 		}
 		for _, lib := range libs.Items {
@@ -1687,6 +1719,7 @@ func (a *App) runCatalogSync(ctx context.Context) (Catalog, int, error) {
 				applyServerIdentity(&lib, server.ID)
 			}
 			next.Libraries = append(next.Libraries, lib)
+			serverLibraries++
 			for start := 0; ; {
 				var page struct {
 					Items            []Item
@@ -1694,6 +1727,7 @@ func (a *App) runCatalogSync(ctx context.Context) (Catalog, int, error) {
 				}
 				q := url.Values{"ParentId": {remoteLibraryID}, "Recursive": {"true"}, "SortBy": {"DateCreated"}, "SortOrder": {"Descending"}, "Fields": {"Overview,Path,Genres,ProviderIds,MediaSources,MediaStreams,PremiereDate,DateCreated,ParentId,SeriesId,SeriesName,SeasonId,IndexNumber"}, "StartIndex": {fmt.Sprint(start)}, "Limit": {"500"}}
 				if err := a.fetchMediaServer(ctx, server, "/Items?"+q.Encode(), &page); err != nil {
+					log.Printf("vloader: catalog sync event=server_failed source=%s stage=items libraries=%d items=%d duration=%s", server.Type, serverLibraries, serverItems, time.Since(serverStarted).Round(time.Millisecond))
 					return Catalog{}, http.StatusBadGateway, err
 				}
 				for _, item := range page.Items {
@@ -1702,20 +1736,25 @@ func (a *App) runCatalogSync(ctx context.Context) (Catalog, int, error) {
 						applyServerIdentity(&item, server.ID)
 					}
 					next.Items = append(next.Items, item)
+					serverItems++
 				}
 				start += len(page.Items)
 				if start >= page.TotalRecordCount || len(page.Items) == 0 {
 					break
 				}
 				if start > 100000 {
+					log.Printf("vloader: catalog sync event=server_failed source=%s stage=item_limit libraries=%d items=%d duration=%s", server.Type, serverLibraries, serverItems, time.Since(serverStarted).Round(time.Millisecond))
 					return Catalog{}, http.StatusUnprocessableEntity, errors.New("Library exceeds 100,000 items")
 				}
 			}
 		}
+		log.Printf("vloader: catalog sync event=server_completed source=%s libraries=%d items=%d duration=%s", server.Type, serverLibraries, serverItems, time.Since(serverStarted).Round(time.Millisecond))
 	}
 	if err := persist(a.data+"/catalog.json", next); err != nil {
+		log.Printf("vloader: catalog sync event=persist_failed libraries=%d items=%d", len(next.Libraries), len(next.Items))
 		return Catalog{}, http.StatusInternalServerError, errors.New("Failed to save the catalog")
 	}
+	log.Printf("vloader: catalog sync event=persisted libraries=%d items=%d", len(next.Libraries), len(next.Items))
 	a.mu.Lock()
 	a.catalog = next
 	previousWishes := append([]Wish(nil), a.wishes...)

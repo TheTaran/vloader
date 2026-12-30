@@ -1,4 +1,5 @@
 ## Unreleased
+- Add privacy-safe console events for login outcomes, request lifecycle, and media/Arr catalog synchronization duration and record counts.
 - Remove the obsolete Sonarr language-profile selector and stop querying or sending the deprecated language-profile API field.
 - Store reduced Radarr and Sonarr catalog snapshots and automatically approve matching requests already in their queues.
 - Approve requests for movies already present in Radarr after verifying their TMDb ID.

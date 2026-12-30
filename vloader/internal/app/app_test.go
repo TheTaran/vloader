@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -118,6 +119,10 @@ func TestDisabledLocalAuthenticationOnlyExposesOIDC(t *testing.T) {
 }
 
 func TestMultipleMediaServersUseDistinctCatalogIDs(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	server := func(name string) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("X-Emby-Token") != name+"-key" {
@@ -138,7 +143,7 @@ func TestMultipleMediaServersUseDistinctCatalogIDs(t *testing.T) {
 	defer jellyfin.Close()
 	a := testApp(t)
 	a.cfg.MediaServers = []MediaServer{{ID: "emby", Type: "emby", URL: emby.URL, APIKey: "emby-key", SourceMode: "emby", SourcePrefix: "/media"}, {ID: "jellyfin", Type: "jellyfin", URL: jellyfin.URL, APIKey: "jellyfin-key", SourceMode: "emby", SourcePrefix: "/media"}}
-	catalog, status, err := a.runCatalogSync(context.Background())
+	catalog, status, err := a.runCatalogSync(context.Background(), "test")
 	if err != nil || status != http.StatusOK || len(catalog.Libraries) != 2 || len(catalog.Items) != 2 {
 		t.Fatalf("multi-server sync failed: status=%d err=%v catalog=%+v", status, err, catalog)
 	}
@@ -150,6 +155,11 @@ func TestMultipleMediaServersUseDistinctCatalogIDs(t *testing.T) {
 	}
 	if _, _, ok := a.sourceItem("jellyfin::movie", true); !ok {
 		t.Fatal("could not resolve Jellyfin item to its server")
+	}
+	for _, want := range []string{"catalog sync event=started trigger=test servers=2", "catalog sync event=server_completed source=emby libraries=1 items=1", "catalog sync event=server_completed source=jellyfin libraries=1 items=1", "catalog sync event=persisted libraries=2 items=2", "catalog sync event=completed trigger=test libraries=2 items=2"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("missing sync log %q in %q", want, logs.String())
+		}
 	}
 }
 
@@ -402,6 +412,73 @@ func TestLoginDenialAndExpiry(t *testing.T) {
 	a.sessions["expired"] = session{User: "admin", Expiry: time.Now().Add(-time.Second)}
 	if w := request(a, "GET", "/api/catalog", "", "", "expired"); w.Code != 401 {
 		t.Fatal(w.Code)
+	}
+}
+
+func TestLoginDoesNotSucceedWhenSessionLimitIsReached(t *testing.T) {
+	a := testApp(t)
+	for i := 0; i < 1000; i++ {
+		a.sessions[fmt.Sprintf("session-%d", i)] = session{User: "existing", Expiry: time.Now().Add(time.Hour)}
+	}
+
+	w := request(a, http.MethodPost, "/auth/login", `{"Username":"admin","Password":"test-password-strong-123"}`, a.origin, "")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("login with full session store returned %d, want 503", w.Code)
+	}
+	if len(w.Result().Cookies()) != 0 || strings.Contains(w.Body.String(), `"ok":true`) {
+		t.Fatalf("login appeared successful without an issued session: cookies=%v body=%s", w.Result().Cookies(), w.Body.String())
+	}
+}
+
+func TestLoginLogsOutcomesWithoutCredentials(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	a := testApp(t)
+	if w := request(a, http.MethodPost, "/auth/login", `{"Username":"private-user","Password":"password-that-must-not-appear"}`, a.origin, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong credentials returned %d", w.Code)
+	}
+	a.mu.Lock()
+	delete(a.attempts, "local")
+	a.mu.Unlock()
+	if w := request(a, http.MethodPost, "/auth/login", `{"Username":"admin","Password":"test-password-strong-123"}`, a.origin, ""); w.Code != http.StatusOK {
+		t.Fatalf("valid credentials returned %d", w.Code)
+	}
+	got := logs.String()
+	if !strings.Contains(got, "auth event=local_login outcome=failed reason=invalid_credentials") || !strings.Contains(got, "auth event=local_login outcome=success role=admin") {
+		t.Fatalf("login outcomes are missing from logs: %q", got)
+	}
+	if strings.Contains(got, "private-user") || strings.Contains(got, "password-that-must-not-appear") || strings.Contains(got, "test-password-strong-123") {
+		t.Fatalf("credentials appeared in logs: %q", got)
+	}
+}
+
+func TestCreateWishLogsStateWithoutTitleOrUserName(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	a := testApp(t)
+	a.sessions["viewer-session"] = session{User: "private-account-name", DisplayName: "private-display-name", Expiry: time.Now().Add(time.Hour)}
+	sessionRoles.Store("viewer-session", "user")
+	t.Cleanup(func() { sessionRoles.Delete("viewer-session") })
+	created := request(a, http.MethodPost, "/api/wishes", `{"title":"private media title","type":"Movie","source":"manual"}`, a.origin, "viewer-session")
+	if created.Code != http.StatusOK {
+		t.Fatalf("create request status=%d body=%s", created.Code, created.Body.String())
+	}
+	var wish Wish
+	if err := json.Unmarshal(created.Body.Bytes(), &wish); err != nil {
+		t.Fatal(err)
+	}
+	got := logs.String()
+	if !strings.Contains(got, "request event=created request_id="+wish.ID+" type=Movie status=pending") {
+		t.Fatalf("request lifecycle log missing: %q", got)
+	}
+	for _, privateValue := range []string{"private-account-name", "private-display-name", "private media title"} {
+		if strings.Contains(got, privateValue) {
+			t.Fatalf("private request detail %q appeared in logs: %q", privateValue, got)
+		}
 	}
 }
 func TestRelativeSource(t *testing.T) {

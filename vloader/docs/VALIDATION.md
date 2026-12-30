@@ -80,3 +80,17 @@ Validation completed:
 - Development container health check returned `{"status":"ok"}`.
 
 Live SMTP delivery, OIDC provider behavior, Emby synchronization, and remote SMB/NFS mounts were not exercised; these require deployment-specific servers and credentials.
+
+## v1.2.0 release review — 2026-12-28
+
+Author self-review of the console observability and login session-limit changes. Authentication log entries omit credentials and account identifiers. Request events use opaque request IDs and media types without titles or requester names. Synchronization events report source type, counts, outcomes and durations without service URLs, API keys or media paths. The login handlers now stop when the session limit prevents issuing a session. No critical or high-severity findings were identified. This is not an independent review.
+
+Validation completed:
+
+- `gofmt`, `go test ./...`, `go test -race ./...`, and `go vet ./...` passed using Go 1.27.5.
+- `govulncheck@v1.8.0 ./...` reported no vulnerabilities.
+- Python release, component-version and entrypoint tests passed (16 tests).
+- `docker compose config --quiet`, development image rebuild, container restart and `/healthz` check passed. The development container reported healthy.
+- `git diff --check` passed.
+
+Live OIDC, Emby, Radarr and Sonarr services were not exercised. Their integration behavior was not claimed as verified by this review.
